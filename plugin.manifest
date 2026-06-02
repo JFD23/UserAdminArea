@@ -1,6 +1,6 @@
 pluginname=UserAdminArea
 pluginclassname=UserAdminArea
-version=2.4.6
+version=2.4.7
 origin=data-quest
 studipMinVersion=5.0
-studipMaxVersion=5.5.99
+studipMaxVersion=6.2.99

@@ -357,9 +357,9 @@ class UserController extends PluginController
             $datafield_id = substr($attribute, strlen("datafield_"));
             foreach ($users as $user) {
                 $course_value = DatafieldEntryModel::findOneBySQL("datafield_id = ? AND range_id = ?", array($datafield_id, $user->getId()));
-                if ($value === null && $course_value->content !== '') {
+                if ($value === null && !empty($course_value->content)) {
                     $value = $course_value->content;
-                } elseif ($value != $course_value->content) {
+                } elseif ($value != ($course_value->content ?? '')) {
                     $value = false;
                 }
             }
