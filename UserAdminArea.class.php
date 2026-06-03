@@ -7,6 +7,91 @@ require_once __DIR__.'/lib/UserAdminAreaHull.php';
 
 class UserAdminArea extends StudIPPlugin implements SystemPlugin
 {
+    /**
+     * Tries to interpret a search value as timestamp filter syntax.
+     *
+     * Supported patterns:
+     * - dd.mm.yyyy / yyyy-mm-dd       => whole day range
+     * - mm.yyyy / yyyy-mm             => whole month range
+     * - yyyy (4-digit year)           => whole year range
+     * - !=dd.mm.yyyy / !dd.mm.yyyy / <>dd.mm.yyyy => outside day range
+     * - !=mm.yyyy / <>mm.yyyy         => outside month range
+     * - !=yyyy / <>yyyy               => outside year range
+     * - 1234567890..1234567999        => numeric timestamp range
+     * - !=1234567890 / !... / <>...   => not-equal timestamp
+     * - >1234567890, >=..., <..., <=... => comparison operators
+     *
+     * Returns null when value should be handled as exact string.
+     */
+    private static function parseTimestampSearch(string $value): ?array
+    {
+        $value = trim($value);
+        if ($value === '') {
+            return null;
+        }
+
+        // --- numeric range: 1234..5678 ---
+        if (preg_match('/^(\d{9,})\s*\.\.\s*(\d{9,})$/', $value, $match)) {
+            $from = (int) $match[1];
+            $to   = (int) $match[2];
+            if ($from > $to) {
+                [$from, $to] = [$to, $from];
+            }
+            return ['kind' => 'between', 'from' => $from, 'to' => $to];
+        }
+
+        // --- comparison operators on raw timestamps ---
+        if (preg_match('/^(<=|>=|<|>)\s*(\d{9,})$/', $value, $match)) {
+            return ['kind' => 'compare', 'op' => $match[1], 'value' => (int) $match[2]];
+        }
+
+        // --- not-equal on raw timestamps: !=, !, <> ---
+        if (preg_match('/^(?:!=|<>|!)\s*(\d{9,})$/', $value, $match)) {
+            return ['kind' => 'compare', 'op' => '!=', 'value' => (int) $match[1]];
+        }
+
+        // --- detect negation prefix for date strings: !=, !, <> ---
+        $is_negated_date = false;
+        if (preg_match('/^(?:!=|<>|!)\s*(.+)$/', $value, $match)) {
+            $is_negated_date = true;
+            $value = trim($match[1]);
+        }
+
+        // --- whole year: yyyy ---
+        if (preg_match('/^(\d{4})$/', $value, $match)) {
+            $year = (int) $match[1];
+            if ($year >= 1970 && $year <= 2100) {
+                $from = (new \DateTimeImmutable("$year-01-01 00:00:00"))->getTimestamp();
+                $to   = (new \DateTimeImmutable("$year-12-31 23:59:59"))->getTimestamp();
+                return ['kind' => $is_negated_date ? 'outside' : 'between', 'from' => $from, 'to' => $to];
+            }
+        }
+
+        // --- whole month: mm.yyyy or yyyy-mm ---
+        $month_day = \DateTimeImmutable::createFromFormat('!m.Y', $value)
+            ?: \DateTimeImmutable::createFromFormat('!Y-m', $value);
+        if ($month_day !== false) {
+            $from = $month_day->getTimestamp();
+            $last = (int) $month_day->format('t');
+            $to   = $month_day->modify("+$last days")->modify('-1 second')->getTimestamp();
+            return ['kind' => $is_negated_date ? 'outside' : 'between', 'from' => $from, 'to' => $to];
+        }
+
+        // --- whole day: dd.mm.yyyy or yyyy-mm-dd ---
+        $day = \DateTimeImmutable::createFromFormat('!d.m.Y', $value)
+            ?: \DateTimeImmutable::createFromFormat('!Y-m-d', $value);
+        if ($day !== false) {
+            $start = $day->getTimestamp();
+            return [
+                'kind' => $is_negated_date ? 'outside' : 'between',
+                'from' => $start,
+                'to'   => $start + 86399,
+            ];
+        }
+
+        return null;
+    }
+
     public function __construct()
     {
         parent::__construct();
@@ -125,14 +210,60 @@ class UserAdminArea extends StudIPPlugin implements SystemPlugin
             if (($GLOBALS['user']->cfg->getValue("ADMIN_USER_DATAFIELD_".$datafield->getId()) !== null) && ($GLOBALS['user']->cfg->getValue("ADMIN_USER_DATAFIELD_".$datafield->getId()) !== '')) {
                 $value = $GLOBALS['user']->cfg->getValue("ADMIN_USER_DATAFIELD_".$datafield->getId());
                 $query->join("de", "datafields_entries", "de.range_id = auth_user_md5.user_id", "LEFT JOIN");
-                $query->where(
-                    "datafields_entries_".$datafield->getId(),
-                    "(de.`content` = :datafield_".$datafield->getId()."_content AND de.datafield_id = :datafield_".$datafield->getId()."_id)",
-                    array(
-                        'datafield_'.$datafield->getId().'_content' => $value,
-                        'datafield_'.$datafield->getId().'_id'      => $datafield->getId()
-                    )
-                );
+                $filter = self::parseTimestampSearch((string) $value);
+
+                if ($filter && $datafield['type'] !== 'bool') {
+                    if ($filter['kind'] === 'between') {
+                        $query->where(
+                            "datafields_entries_".$datafield->getId(),
+                            "((de.datafield_id = :datafield_".$datafield->getId()."_id)
+                              AND
+                              (
+                                de.content = :datafield_".$datafield->getId()."_content
+                                OR
+                                (de.content REGEXP '^[0-9]{9,}$' AND CAST(de.content AS UNSIGNED) BETWEEN :datafield_".$datafield->getId()."_from AND :datafield_".$datafield->getId()."_to)
+                              ))",
+                            [
+                                'datafield_'.$datafield->getId().'_id'      => $datafield->getId(),
+                                'datafield_'.$datafield->getId().'_content' => $value,
+                                'datafield_'.$datafield->getId().'_from'    => $filter['from'],
+                                'datafield_'.$datafield->getId().'_to'      => $filter['to'],
+                            ]
+                        );
+                    } elseif ($filter['kind'] === 'outside') {
+                        $query->where(
+                            "datafields_entries_".$datafield->getId(),
+                            "((de.datafield_id = :datafield_".$datafield->getId()."_id)
+                              AND de.content REGEXP '^[0-9]{9,}$'
+                              AND (CAST(de.content AS UNSIGNED) < :datafield_".$datafield->getId()."_from OR CAST(de.content AS UNSIGNED) > :datafield_".$datafield->getId()."_to))",
+                            [
+                                'datafield_'.$datafield->getId().'_id'      => $datafield->getId(),
+                                'datafield_'.$datafield->getId().'_from'    => $filter['from'],
+                                'datafield_'.$datafield->getId().'_to'      => $filter['to'],
+                            ]
+                        );
+                    } else {
+                        $query->where(
+                            "datafields_entries_".$datafield->getId(),
+                            "((de.datafield_id = :datafield_".$datafield->getId()."_id)
+                              AND de.content REGEXP '^[0-9]{9,}$'
+                              AND CAST(de.content AS UNSIGNED) " . $filter['op'] . " :datafield_".$datafield->getId()."_cmp)",
+                            [
+                                'datafield_'.$datafield->getId().'_id'  => $datafield->getId(),
+                                'datafield_'.$datafield->getId().'_cmp' => $filter['value'],
+                            ]
+                        );
+                    }
+                } else {
+                    $query->where(
+                        "datafields_entries_".$datafield->getId(),
+                        "(de.`content` = :datafield_".$datafield->getId()."_content AND de.datafield_id = :datafield_".$datafield->getId()."_id)",
+                        [
+                            'datafield_'.$datafield->getId().'_content' => $value,
+                            'datafield_'.$datafield->getId().'_id'      => $datafield->getId()
+                        ]
+                    );
+                }
             }
         }
         return $query;

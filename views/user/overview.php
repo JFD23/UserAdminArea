@@ -319,4 +319,10 @@ $actions->addLink(
     Icon::create("export"),
     array('data-dialog' => 1)
 );
+$actions->addLink(
+    _('Suchsyntax für Datumsfelder'),
+    PluginEngine::getURL($plugin, array(), "user/timestamp_help"),
+    Icon::create("info-circle"),
+    array('data-dialog' => 1)
+);
 Sidebar::Get()->addWidget($actions);
